@@ -2,12 +2,14 @@ from fastapi import FastAPI, HTTPException, Depends, File, UploadFile, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
-from sqlalchemy import create_engine, Column, String, Integer, Float, Text, ForeignKey, text
-from sqlalchemy.orm import declarative_base, sessionmaker, Session, relationship
-from pydantic import BaseModel
+from fastapi.concurrency import run_in_threadpool
+from sqlalchemy import create_engine, Column, String, Integer, Float, Text, ForeignKey, text, inspect
+from sqlalchemy.orm import declarative_base, sessionmaker, Session, relationship, selectinload
+from pydantic import BaseModel, field_validator
 from typing import Optional, List
-from datetime import datetime
-import random, string, os, sys, uvicorn, re, json, hashlib, secrets
+from datetime import datetime, timedelta
+import random, string, os, sys, uvicorn, re, json, hashlib, secrets, hmac
+import db_neon
 
 try:
     import fitz  # pymupdf
@@ -24,7 +26,8 @@ except ImportError:
     HAS_OPENPYXL = False
 
 # ── APP ───────────────────────────────────────────────────────────────────────
-app = FastAPI(title="Fiche Technique BOGOTA")
+app = FastAPI(title="Fiche Technique BOGOTA",
+              docs_url=None, redoc_url=None, openapi_url=None)
 
 # ── DATABASE ──────────────────────────────────────────────────────────────────
 _FROZEN = getattr(sys, 'frozen', False)
@@ -44,9 +47,35 @@ else:
     STATIC_DIR = os.path.join(BASE_DIR, 'static')
     DATA_DIR   = BASE_DIR
 
-DATABASE_URL = f"sqlite:///{os.path.join(DATA_DIR, 'fiches_bogota.db')}"
+def _arret_base_injoignable(erreur):
+    """Base en ligne configurée mais inaccessible : on s'arrête avec un message.
+    Surtout pas de repli silencieux sur la base locale : les saisies faites
+    hors ligne n'apparaîtraient jamais sur les autres postes."""
+    message = ("Impossible de joindre la base de données en ligne.\n\n"
+               "Vérifiez la connexion internet et le fichier neon.txt.\n\n"
+               f"Détail : {type(erreur).__name__}: {str(erreur)[:300]}")
+    try:
+        with open(os.path.join(DATA_DIR, 'erreur-base.log'), 'w', encoding='utf-8') as journal:
+            journal.write(message)
+    except OSError:
+        pass
+    if _FROZEN and not os.environ.get("FICHE_NO_BROWSER"):
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(0, message, "Fiche Technique", 0x10)
+    sys.exit(message)
 
-engine       = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
+try:
+    _ADRESSE_NEON = db_neon.lire_adresse(DATA_DIR)
+    engine = db_neon.creer_moteur(_ADRESSE_NEON) if _ADRESSE_NEON else None
+except Exception as _erreur:
+    _arret_base_injoignable(_erreur)
+
+EN_LIGNE = engine is not None
+if not EN_LIGNE:
+    engine = create_engine(f"sqlite:///{os.path.join(DATA_DIR, 'fiches_bogota.db')}",
+                           connect_args={"check_same_thread": False})
+# Utilisé par migrer_vers_neon.py : créer les tables sans y ajouter de données
+_SANS_INIT = bool(os.environ.get("FICHE_NO_INIT"))
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 Base         = declarative_base()
 
@@ -185,8 +214,9 @@ Base.metadata.create_all(bind=engine)
 def migrate():
     """Ajoute les nouvelles colonnes si elles n'existent pas encore."""
     with engine.connect() as conn:
-        result  = conn.execute(text("PRAGMA table_info(fiches)"))
-        existing = {row[1] for row in result}
+        def _cols(table):
+            return {c["name"] for c in inspect(conn).get_columns(table)}
+        existing = _cols("fiches")
         new_cols = {
             'apparence_normale':  'TEXT',
             'apparence_anormale': 'TEXT',
@@ -199,28 +229,24 @@ def migrate():
             if col not in existing:
                 conn.execute(text(f'ALTER TABLE fiches ADD COLUMN {col} {typ}'))
         # Migration table categories — colonne groupe
-        cat_info = conn.execute(text("PRAGMA table_info(categories)"))
-        cat_cols = {row[1] for row in cat_info}
+        cat_cols = _cols("categories")
         if 'groupe' not in cat_cols:
             conn.execute(text("ALTER TABLE categories ADD COLUMN groupe TEXT DEFAULT 'PRODUCTION'"))
             conn.execute(text("UPDATE categories SET groupe='PREPA' WHERE id IN ('prepa_cuisine','prepa_sauce','sauces')"))
         # Migration table historique
-        hist_info = conn.execute(text("PRAGMA table_info(historique)"))
-        hist_cols = {row[1] for row in hist_info}
+        hist_cols = _cols("historique")
         if 'details' not in hist_cols:
             conn.execute(text('ALTER TABLE historique ADD COLUMN details TEXT'))
         # Migration table ingredients — colonne prix
-        ing_info = conn.execute(text("PRAGMA table_info(ingredients)"))
-        ing_cols = {row[1] for row in ing_info}
+        ing_cols = _cols("ingredients")
         if 'prix' not in ing_cols:
             conn.execute(text('ALTER TABLE ingredients ADD COLUMN prix REAL'))
         # Paramètres application
-        settings_info = conn.execute(text("SELECT name FROM sqlite_master WHERE type='table' AND name='app_settings'"))
-        if not settings_info.fetchone():
+        if not inspect(conn).has_table("app_settings"):
             conn.execute(text("CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT)"))
             conn.execute(text("INSERT INTO app_settings VALUES ('coeff_min','1.5'),('coeff_norm','2.0'),('coeff_default','2.0')"))
         # Migration fiches — colonnes prix_plancher / prix_plafond
-        _f_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(fiches)"))}
+        _f_cols = _cols("fiches")
         if 'prix_plancher' not in _f_cols:
             conn.execute(text("ALTER TABLE fiches ADD COLUMN prix_plancher REAL"))
             conn.commit()
@@ -232,7 +258,7 @@ def migrate():
             conn.execute(text("ALTER TABLE fiches ADD COLUMN prix_vente_reel REAL"))
             conn.commit()
         # Migration ingredients_catalogue — colonnes prix_plancher / prix_plafond
-        _ic_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(ingredients_catalogue)"))}
+        _ic_cols = _cols("ingredients_catalogue")
         if 'prix_plancher' not in _ic_cols:
             conn.execute(text("ALTER TABLE ingredients_catalogue ADD COLUMN prix_plancher REAL"))
             conn.commit()
@@ -245,8 +271,7 @@ def migrate():
             if not _r.fetchone():
                 conn.execute(text("INSERT INTO app_settings (key,value) VALUES (:k,'')"), {"k": _k})
         # Table fournisseur_prix
-        fp_check = conn.execute(text("SELECT name FROM sqlite_master WHERE type='table' AND name='fournisseur_prix'"))
-        if not fp_check.fetchone():
+        if not inspect(conn).has_table("fournisseur_prix"):
             conn.execute(text("""
                 CREATE TABLE fournisseur_prix (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -322,7 +347,8 @@ def migrate():
 
         conn.commit()
 
-migrate()
+if not _SANS_INIT:
+    migrate()
 
 # ── PYDANTIC SCHEMAS ──────────────────────────────────────────────────────────
 class IngredientIn(BaseModel):
@@ -383,6 +409,11 @@ class FicheIn(BaseModel):
     prix_plafond:       Optional[float]     = None
     prix_vente_reel:    Optional[float]     = None
 
+    @field_validator("categorie")
+    @classmethod
+    def _categorie_vide(cls, valeur):
+        return valeur or None
+
 class CategorieIn(BaseModel):
     id:      Optional[str] = None
     nom:     str
@@ -413,30 +444,61 @@ def get_db():
     finally: db.close()
 
 # ── AUTH HELPERS ──────────────────────────────────────────────────────────────
+def _scrypt(password: str, sel: bytes) -> str:
+    return hashlib.scrypt(password.encode("utf-8"), salt=sel, n=2**14, r=8, p=1).hex()
+
 def hash_password(password: str) -> str:
-    return hashlib.sha256(password.encode("utf-8")).hexdigest()
+    # En ligne : hachage salé et lent. En local : format d'origine, pour que
+    # l'ancienne version du logiciel puisse toujours lire la base.
+    if not EN_LIGNE:
+        return hashlib.sha256(password.encode("utf-8")).hexdigest()
+    sel = secrets.token_bytes(16)
+    return f"scrypt${sel.hex()}${_scrypt(password, sel)}"
 
 def verify_password(password: str, password_hash: str) -> bool:
-    return hash_password(password) == password_hash
+    if password_hash.startswith("scrypt$"):
+        _, sel, attendu = password_hash.split("$")
+        return hmac.compare_digest(_scrypt(password, bytes.fromhex(sel)), attendu)
+    ancien = hashlib.sha256(password.encode("utf-8")).hexdigest()
+    return hmac.compare_digest(ancien, password_hash)
 
 def create_default_admin():
     db = SessionLocal()
     try:
         if db.query(User).count() == 0:
+            mdp = "admin123"
+            if EN_LIGNE:
+                # Jamais de mot de passe connu de tous sur internet.
+                mdp = os.environ.get("FICHE_ADMIN_PASSWORD", "")
+                if len(mdp) < 10:
+                    print("Aucun compte : definissez FICHE_ADMIN_PASSWORD (10 caracteres min).")
+                    return
             db.add(User(
                 username="admin",
-                password_hash=hash_password("admin123"),
+                password_hash=hash_password(mdp),
                 role="admin",
                 is_active=1,
                 created_at=datetime.utcnow().isoformat()
             ))
             db.commit()
-            print("Compte admin par defaut cree (admin / admin123)")
+            print("Compte admin cree")
     finally:
         db.close()
 
 # ── MIDDLEWARE AUTH ────────────────────────────────────────────────────────────
 PUBLIC_PATHS = {"/api/auth/login"}
+
+def _utilisateur_du_jeton(token: str):
+    db = SessionLocal()
+    try:
+        requete = db.query(User).join(UserSession, UserSession.user_id == User.id)\
+                    .filter(UserSession.token == token, User.is_active == 1)
+        if EN_LIGNE:     # en ligne, une session expire au bout de 30 jours
+            limite = (datetime.utcnow() - timedelta(days=30)).isoformat()
+            requete = requete.filter(UserSession.created_at >= limite)
+        return requete.first()
+    finally:
+        db.close()
 
 class AuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
@@ -447,21 +509,15 @@ class AuthMiddleware(BaseHTTPMiddleware):
         token = request.headers.get("Authorization", "").replace("Bearer ", "").strip()
         if not token:
             return JSONResponse({"detail": "Non authentifie"}, status_code=401)
-        db = SessionLocal()
-        try:
-            sess = db.query(UserSession).filter(UserSession.token == token).first()
-            if not sess:
-                return JSONResponse({"detail": "Session invalide"}, status_code=401)
-            user = db.query(User).filter(User.id == sess.user_id, User.is_active == 1).first()
-            if not user:
-                return JSONResponse({"detail": "Utilisateur introuvable"}, status_code=401)
-            request.state.current_user = user
-        finally:
-            db.close()
+        user = await run_in_threadpool(_utilisateur_du_jeton, token)
+        if not user:
+            return JSONResponse({"detail": "Session invalide"}, status_code=401)
+        request.state.current_user = user
         return await call_next(request)
 
 app.add_middleware(AuthMiddleware)
-create_default_admin()
+if not _SANS_INIT:
+    create_default_admin()
 
 def get_current_user(request: Request, db: Session = Depends(get_db)):
     return getattr(request.state, "current_user", None)
@@ -469,6 +525,9 @@ def get_current_user(request: Request, db: Session = Depends(get_db)):
 def gen_id(prefix=""):
     return prefix + datetime.utcnow().strftime("%Y%m%d%H%M%S") + \
            ''.join(random.choices(string.ascii_lowercase, k=4))
+
+def _ordonne(requete, colonne):
+    return requete.order_by(colonne) if EN_LIGNE else requete
 
 def fiche_to_dict(f):
     return {
@@ -540,11 +599,30 @@ def require_admin(request: Request, db=None):
         raise HTTPException(403, "Accès réservé aux administrateurs")
 
 # ── ROUTES : AUTHENTIFICATION ────────────────────────────────────────────────
+# Freine les essais répétés de mots de passe (en ligne seulement).
+_ECHECS_CONNEXION: dict = {}
+
+def _echecs_recents(cle: str) -> list:
+    limite = datetime.utcnow() - timedelta(minutes=15)
+    recents = [h for h in _ECHECS_CONNEXION.get(cle, []) if h > limite]
+    _ECHECS_CONNEXION[cle] = recents
+    return recents
+
 @app.post("/api/auth/login")
-def login(data: LoginIn, db: Session = Depends(get_db)):
+def login(data: LoginIn, request: Request, db: Session = Depends(get_db)):
+    adresse = request.headers.get("x-forwarded-for", "").split(",")[0].strip() \
+              or (request.client.host if request.client else "")
+    cle = f"{adresse}|{data.username.lower()}"
+    if EN_LIGNE and len(_echecs_recents(cle)) >= 8:
+        raise HTTPException(429, "Trop d'essais. Réessayez dans 15 minutes.")
     user = db.query(User).filter(User.username == data.username, User.is_active == 1).first()
     if not user or not verify_password(data.password, user.password_hash):
+        if EN_LIGNE:
+            _ECHECS_CONNEXION.setdefault(cle, []).append(datetime.utcnow())
         raise HTTPException(status_code=401, detail="Identifiants incorrects")
+    _ECHECS_CONNEXION.pop(cle, None)
+    if EN_LIGNE and not user.password_hash.startswith("scrypt$"):
+        user.password_hash = hash_password(data.password)
     token = secrets.token_hex(32)
     db.add(UserSession(token=token, user_id=user.id, created_at=datetime.utcnow().isoformat()))
     log_history(db, "connexion", str(user.id), user.username, {"role": user.role}, par=user.username, type_="auth")
@@ -652,8 +730,10 @@ def delete_user(user_id: int, request: Request, db: Session = Depends(get_db)):
 # ── ROUTES : FICHES ───────────────────────────────────────────────────────────
 @app.get("/api/fiches")
 def list_fiches(db: Session = Depends(get_db)):
-    return [fiche_to_dict(f) for f in
-            db.query(Fiche).order_by(Fiche.updated_at.desc()).all()]
+    fiches = db.query(Fiche).options(
+        selectinload(Fiche.ingredients), selectinload(Fiche.etapes), selectinload(Fiche.allergenes)
+    ).order_by(Fiche.updated_at.desc()).all()
+    return [fiche_to_dict(f) for f in fiches]
 
 @app.post("/api/fiches", status_code=201)
 def create_fiche(data: FicheIn, request: Request, db: Session = Depends(get_db)):
@@ -835,7 +915,7 @@ def clear_historique(request: Request, db: Session = Depends(get_db)):
 @app.get("/api/categories")
 def list_categories(db: Session = Depends(get_db)):
     return [{"id": c.id, "nom": c.nom, "couleur": c.couleur, "groupe": c.groupe or "PRODUCTION"}
-            for c in db.query(Categorie).all()]
+            for c in _ordonne(db.query(Categorie), Categorie.nom).all()]
 
 @app.post("/api/categories", status_code=201)
 def create_categorie(data: CategorieIn, request: Request, db: Session = Depends(get_db)):
@@ -871,6 +951,7 @@ def delete_categorie(cat_id: str, request: Request, db: Session = Depends(get_db
     c = db.query(Categorie).filter(Categorie.id == cat_id).first()
     if not c: raise HTTPException(404)
     log_history(db, "supprimer", c.id, c.nom, {}, par=actor.username if actor else None, type_="categorie")
+    db.query(Fiche).filter(Fiche.categorie == c.id).update({Fiche.categorie: None})
     db.delete(c); db.commit()
     return {"ok": True}
 
@@ -1367,7 +1448,7 @@ def supprimer_ingredient_fiche(data: SupprimerIngredientIn, request: Request, db
 # ── ROUTES : ALLERGENES ───────────────────────────────────────────────────────
 @app.get("/api/allergenes")
 def list_allergenes(db: Session = Depends(get_db)):
-    return [a.nom for a in db.query(Allergene).all()]
+    return [a.nom for a in _ordonne(db.query(Allergene), Allergene.nom).all()]
 
 @app.post("/api/allergenes", status_code=201)
 def create_allergene(data: AllergeneIn, request: Request, db: Session = Depends(get_db)):
@@ -1418,7 +1499,8 @@ def seed():
             db.add(Allergene(nom=a))
     db.commit(); db.close()
 
-seed()
+if not _SANS_INIT:
+    seed()
 
 # ── PARSEUR PDF ───────────────────────────────────────────────────────────────
 def parse_fiche_pdf(text: str):
@@ -1837,7 +1919,16 @@ async def sync_haccp(file: UploadFile = File(...), request: Request = None, db: 
 
                 def _v(key, fallback=None):
                     val = data_row.get(key)
-                    return val if val is not None and val != "" else fallback
+                    if val is None or val == "":
+                        return fallback
+                    if key in ("Quantité", "Préparation (min)", "Cuisson (min)", "Température (°C)",
+                               "Coût matière (Ar)", "Coefficient"):
+                        try:
+                            nombre = float(str(val).replace(",", ".").strip())
+                        except ValueError:
+                            return fallback
+                        return nombre if key in ("Coût matière (Ar)", "Coefficient") else round(nombre)
+                    return str(val)
 
                 if existing:
                     existing.nom = nom
@@ -1923,7 +2014,10 @@ if __name__ == "__main__":
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             return s.connect_ex(('localhost', port)) != 0
 
-    PORT = 8000
+    PORT = int(os.environ.get("FICHE_PORT", "8000"))
+
+    if os.environ.get("FICHE_NO_BROWSER"):
+        webbrowser.open = lambda *a, **k: None
 
     if not port_libre(PORT):
         # Un serveur tourne déjà → ouvrir simplement le navigateur

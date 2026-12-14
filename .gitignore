@@ -16,3 +16,7 @@ fiches_bogota.db
 # Fichiers système
 .DS_Store
 Thumbs.db
+
+# Adresse de la base en ligne (contient le mot de passe)
+neon.txt
+erreur-base.log
