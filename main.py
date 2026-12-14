@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException, Depends, File, UploadFile, Request
+from fastapi import FastAPI, HTTPException, Depends, File, UploadFile, Request, Form
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -8,7 +8,7 @@ from sqlalchemy.orm import declarative_base, sessionmaker, Session, relationship
 from pydantic import BaseModel, field_validator
 from typing import Optional, List
 from datetime import datetime, timedelta
-import random, string, os, sys, uvicorn, re, json, hashlib, secrets, hmac
+import random, string, os, sys, uvicorn, re, json, hashlib, secrets, hmac, sqlite3, tempfile
 import db_neon
 
 try:
@@ -1987,6 +1987,169 @@ async def sync_haccp(file: UploadFile = File(...), request: Request = None, db: 
 
 
 
+
+# ── ROUTES : IMPORT D'UNE AUTRE BASE (.db) ───────────────────────────────────
+# Ajoute uniquement ce qui manque : aucune donnée existante n'est modifiée ni
+# supprimée. Les comptes, mots de passe et historiques du fichier sont ignorés.
+def _lire_base_importee(contenu: bytes) -> dict:
+    if not contenu.startswith(b"SQLite format 3\x00"):
+        raise HTTPException(400, "Ce fichier n'est pas une base de données .db")
+    if len(contenu) > 100 * 1024 * 1024:
+        raise HTTPException(400, "Fichier trop volumineux (100 Mo maximum)")
+    descripteur, chemin = tempfile.mkstemp(suffix=".db")
+    base = None
+    try:
+        with os.fdopen(descripteur, "wb") as fichier:
+            fichier.write(contenu)
+        base = sqlite3.connect(chemin)
+        base.row_factory = sqlite3.Row
+        presentes = {r[0] for r in base.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "fiches" not in presentes:
+            raise HTTPException(400, "Ce fichier ne contient pas de fiches techniques")
+        return {t: ([dict(r) for r in base.execute(f"SELECT * FROM {t}")] if t in presentes else [])
+                for t in ("fiches", "ingredients", "etapes", "fiche_allergenes",
+                          "categories", "allergenes", "ingredients_catalogue")}
+    except sqlite3.DatabaseError:
+        raise HTTPException(400, "Fichier .db illisible ou abîmé")
+    finally:
+        if base:
+            base.close()
+        try:
+            os.remove(chemin)
+        except OSError:
+            pass
+
+def _valeurs(modele, ligne: dict, ignorer=()) -> dict:
+    """Ne garde que les colonnes connues, converties au type attendu."""
+    resultat = {}
+    for colonne in modele.__table__.columns:
+        nom = colonne.name
+        if nom in ignorer or nom not in ligne:
+            continue
+        valeur = ligne[nom]
+        if valeur is not None:
+            if colonne.type.python_type is str:
+                if isinstance(valeur, bytes):
+                    valeur = valeur.decode("utf-8", "replace")
+                valeur = str(valeur).replace("\x00", "")
+            else:
+                try:
+                    nombre = float(str(valeur).replace(",", "."))
+                    valeur = round(nombre) if colonne.type.python_type is int else nombre
+                except (ValueError, OverflowError):
+                    valeur = None
+        resultat[nom] = valeur
+    return resultat
+
+def _cle(nom) -> str:
+    return " ".join(str(nom or "").split()).casefold()
+
+def _trier_fiches(db, fiches: list):
+    """Sépare les fiches nouvelles de celles déjà présentes (même identifiant ou même nom)."""
+    ids  = {i for (i,) in db.query(Fiche.id).all()}
+    noms = {_cle(n) for (n,) in db.query(Fiche.nom).all()}
+    nouvelles, presentes = [], []
+    for f in fiches:
+        identifiant, nom = str(f.get("id") or ""), _cle(f.get("nom"))
+        if not identifiant or not nom:
+            continue
+        if identifiant in ids or nom in noms:
+            presentes.append(f)
+        else:
+            nouvelles.append(f)
+            ids.add(identifiant); noms.add(nom)
+    return nouvelles, presentes
+
+@app.post("/api/admin/import-db/analyser")
+def analyser_base(request: Request, file: UploadFile = File(...), db: Session = Depends(get_db)):
+    require_admin(request)
+    source = _lire_base_importee(file.file.read())
+    nouvelles, presentes = _trier_fiches(db, source["fiches"])
+    nb = {}
+    for i in source["ingredients"]:
+        nb[i.get("fiche_id")] = nb.get(i.get("fiche_id"), 0) + 1
+    return {
+        "nouvelles": [{"id": str(f["id"]), "nom": str(f["nom"]), "ingredients": nb.get(f["id"], 0)}
+                      for f in sorted(nouvelles, key=lambda x: _cle(x["nom"]))],
+        "presentes": len(presentes),
+    }
+
+@app.post("/api/admin/import-db/importer")
+def importer_base(request: Request, file: UploadFile = File(...), ids: str = Form(...),
+                  db: Session = Depends(get_db)):
+    require_admin(request)
+    try:
+        choisies = {str(i) for i in json.loads(ids)}
+    except (ValueError, TypeError):
+        raise HTTPException(400, "Sélection illisible")
+    source = _lire_base_importee(file.file.read())
+    nouvelles, _ = _trier_fiches(db, source["fiches"])
+    nouvelles = [f for f in nouvelles if str(f["id"]) in choisies]
+    if not nouvelles:
+        return {"fiches": 0, "categories": 0, "catalogue": 0}
+
+    # Catégories manquantes, rapprochées par identifiant puis par nom
+    existantes = {c.id: c for c in db.query(Categorie).all()}
+    par_nom = {_cle(c.nom): c.id for c in existantes.values()}
+    origine = {c.get("id"): c for c in source["categories"]}
+    correspondance, nb_categories = {}, 0
+    def categorie_locale(cid):
+        nonlocal nb_categories
+        if cid in existantes:
+            return cid
+        if cid not in origine:
+            return None
+        if cid not in correspondance:
+            valeurs = _valeurs(Categorie, origine[cid])
+            trouvee = par_nom.get(_cle(valeurs.get("nom")))
+            if not trouvee:
+                db.add(Categorie(**valeurs)); db.flush()
+                par_nom[_cle(valeurs.get("nom"))] = trouvee = cid
+                nb_categories += 1
+            correspondance[cid] = trouvee
+        return correspondance[cid]
+
+    allergenes = {a for (a,) in db.query(Allergene.nom).all()}
+    ajoutees = set()
+    for f in nouvelles:
+        valeurs = _valeurs(Fiche, f)
+        valeurs["categorie"] = categorie_locale(valeurs.get("categorie"))
+        db.add(Fiche(**valeurs)); db.flush()
+        ajoutees.add(f["id"])
+
+    for modele, table in ((Ingredient, "ingredients"), (Etape, "etapes")):
+        for ligne in source[table]:
+            if ligne.get("fiche_id") in ajoutees:
+                valeurs = _valeurs(modele, ligne, ignorer=("id",))
+                if modele is Etape:
+                    valeurs["ordre"] = valeurs.get("ordre") or 0
+                db.add(modele(**valeurs))
+    for ligne in source["fiche_allergenes"]:
+        if ligne.get("fiche_id") in ajoutees and ligne.get("allergene"):
+            if ligne["allergene"] not in allergenes:
+                db.add(Allergene(nom=ligne["allergene"])); allergenes.add(ligne["allergene"])
+            db.add(FicheAllergene(**_valeurs(FicheAllergene, ligne)))
+
+    # Catalogue : seulement les ingrédients absents, les prix en place sont gardés
+    utilises = {_cle(i.get("nom")) for i in source["ingredients"] if i.get("fiche_id") in ajoutees}
+    connus = {_cle(n) for (n,) in db.query(IngredientCatalogue.nom).all()}
+    nb_catalogue = 0
+    for ligne in source["ingredients_catalogue"]:
+        cle = _cle(ligne.get("nom"))
+        if cle in utilises and cle not in connus:
+            valeurs = _valeurs(IngredientCatalogue, ligne, ignorer=("id",))
+            db.add(IngredientCatalogue(**valeurs)); connus.add(cle)
+            record_prix_historique(db, valeurs["nom"], valeurs.get("prix"), valeurs.get("unite"))
+            nb_catalogue += 1
+    if nb_catalogue:
+        db.flush(); record_prix_global(db)
+
+    actor = getattr(request.state, "current_user", None)
+    for f in nouvelles:
+        log_history(db, "créer", f["id"], str(f["nom"]), {"source": "import_base"},
+                    par=actor.username if actor else None)
+    db.commit()
+    return {"fiches": len(ajoutees), "categories": nb_categories, "catalogue": nb_catalogue}
 
 # ── STATIC + FRONTEND ────────────────────────────────────────────────────────
 os.makedirs(STATIC_DIR, exist_ok=True)

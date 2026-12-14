@@ -984,6 +984,11 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-
             <div class="param-card-title">Importer PDF</div>
             <div class="param-card-desc">Importer des fiches depuis un fichier PDF</div>
           </div>
+          <div class="param-card" onclick="document.getElementById('import-base-input').click()">
+            <div class="param-card-icon">🗄️</div>
+            <div class="param-card-title">Importer une base (.db)</div>
+            <div class="param-card-desc">Ajouter les recettes d'un autre ordinateur, sans rien écraser</div>
+          </div>
         </div>
 
       </div>
@@ -1444,6 +1449,23 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-
   </div>
 </div>
 <div id="toast" class="toast"></div>
+
+<input type="file" id="import-base-input" accept=".db" style="display:none" onchange="choisirBase(event)">
+<div id="base-modal-overlay" class="modal-overlay" hidden>
+  <div class="modal" style="max-width:560px;width:95%">
+    <h3>Importer une base (.db)</h3>
+    <p id="base-resume" style="margin-bottom:10px"></p>
+    <div id="base-tout" style="display:flex;gap:8px;margin-bottom:8px">
+      <button class="btn btn-outline" style="font-size:12px;padding:4px 10px" onclick="cocherBase(true)">✓ Tout</button>
+      <button class="btn btn-outline" style="font-size:12px;padding:4px 10px" onclick="cocherBase(false)">✗ Rien</button>
+    </div>
+    <div id="base-liste" style="max-height:45vh;overflow-y:auto;border:1px solid var(--border);border-radius:8px;margin-bottom:18px"></div>
+    <div class="modal-actions">
+      <button class="btn btn-outline" onclick="fermerImportBase()">Annuler</button>
+      <button class="btn btn-primary" id="base-ok" onclick="confirmerImportBase()">Ajouter</button>
+    </div>
+  </div>
+</div>
 
 <!-- Bannière conseil après création de fiche -->
 <div id="fiche-tip-banner" class="fiche-tip-banner" hidden>
@@ -2410,6 +2432,77 @@ async function confirmImportPDF() {
 }
 
 // ── SYNC / IMPORTER EXCEL ────────────────────────────────────────────────────
+// ── IMPORTER UNE AUTRE BASE (.db) ────────────────────────────────────────────
+let _baseFichier = null;
+
+async function _envoyerBase(chemin, form) {
+  const res  = await fetch('/api/admin/import-db/' + chemin, { method: 'POST', headers: bearerHeaders(), body: form });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || res.statusText);
+  return data;
+}
+
+async function choisirBase(e) {
+  const file = e.target.files[0];
+  e.target.value = '';
+  if (!file) return;
+  showToast('Analyse du fichier…');
+  try {
+    const form = new FormData();
+    form.append('file', file);
+    const r = await _envoyerBase('analyser', form);
+    _baseFichier = file;
+    document.getElementById('base-resume').textContent =
+      `${file.name} : ${r.nouvelles.length} fiche(s) nouvelle(s), ${r.presentes} déjà présente(s) (laissées telles quelles).`;
+    document.getElementById('base-liste').innerHTML = r.nouvelles.map(f => `
+      <label style="display:flex;gap:9px;align-items:center;padding:7px 10px;border-bottom:1px solid var(--border);font-size:13px;cursor:pointer">
+        <input type="checkbox" class="base-cb" value="${esc(f.id)}" checked onchange="majSelectionBase()">
+        <span style="flex:1">${esc(f.nom)}</span>
+        <span style="font-size:11px;color:var(--text-3)">${f.ingredients} ingrédient(s)</span>
+      </label>`).join('') || '<div style="padding:20px;text-align:center;color:var(--text-3)">Rien à ajouter.</div>';
+    document.getElementById('base-tout').hidden = !r.nouvelles.length;
+    majSelectionBase();
+    document.getElementById('base-modal-overlay').hidden = false;
+  } catch (err) { showToast('Erreur : ' + err.message); }
+}
+
+function majSelectionBase() {
+  const n = document.querySelectorAll('.base-cb:checked').length;
+  const btn = document.getElementById('base-ok');
+  btn.disabled = !n;
+  btn.textContent = n ? `Ajouter ${n} fiche(s)` : 'Ajouter';
+}
+
+function cocherBase(oui) {
+  document.querySelectorAll('.base-cb').forEach(c => c.checked = oui);
+  majSelectionBase();
+}
+
+function fermerImportBase() {
+  document.getElementById('base-modal-overlay').hidden = true;
+  _baseFichier = null;
+}
+
+async function confirmerImportBase() {
+  const ids = [...document.querySelectorAll('.base-cb:checked')].map(c => c.value);
+  if (!_baseFichier || !ids.length) return;
+  const btn = document.getElementById('base-ok');
+  btn.disabled = true; btn.textContent = 'Importation…';
+  try {
+    const form = new FormData();
+    form.append('file', _baseFichier);
+    form.append('ids', JSON.stringify(ids));
+    const r = await _envoyerBase('importer', form);
+    fermerImportBase();
+    [categories, allAllergens, ingredientsCatalogue] = await Promise.all([
+      api.get('/api/categories'), api.get('/api/allergenes'), api.get('/api/ingredients/catalogue'),
+    ]);
+    await loadFiches();
+    buildAllergenesForm(); renderSidebarCats(); updateFormCategories();
+    showToast(`${r.fiches} fiche(s) ajoutée(s) ✓`);
+  } catch (err) { showToast('Erreur : ' + err.message); majSelectionBase(); }
+}
+
 function syncHACCP() { document.getElementById('sync-haccp-input').click(); }
 
 async function handleSyncHACCP(e) {
